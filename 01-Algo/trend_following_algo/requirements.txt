@@ -1,0 +1,8 @@
+pandas>=2.0
+numpy>=1.24
+pyyaml
+matplotlib
+scipy
+pytest
+# Optional live/historical data source. NOT required for synthetic backtests.
+yfinance

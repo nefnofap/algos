@@ -1,0 +1,250 @@
+//@version=6
+// =============================================================================
+// LVN Reaction Strategy  —  Pine Script v6
+// Trades reactions at validated Low Volume Nodes (LVNs) drawn from a fixed-range
+// volume profile anchored to the latest confirmed HTF swing high -> swing low.
+//
+// Pair with: 01-Algo/lvn_reaction_strategy/SPEC.md
+// Intended chart TF: 5-minute (XAUUSD). Confirmation = 5m candle CLOSE.
+//
+// Scope note: this is the MECHANICAL core (VP-LVN structure + 3-state entries +
+// border stop + next-node target + feasible filters). Footprint / delta / true
+// order-flow confirmation (SPEC sec. 7) are NOT done here — they need order-flow
+// data better handled in the Python backtester. Marked TODO below.
+// =============================================================================
+strategy("LVN Reaction Strategy",
+     overlay              = true,
+     pyramiding           = 0,
+     initial_capital      = 10000,
+     default_qty_type     = strategy.fixed,
+     default_qty_value    = 1,
+     calc_on_every_tick   = false,
+     process_orders_on_close = true,
+     max_bars_back        = 1000,
+     max_boxes_count      = 40,
+     max_lines_count      = 60)
+
+// ============================== INPUTS =======================================
+grpS   = "Swings & Profile"
+swingLen     = input.int(15,  "Swing pivot length (HTF structure)", minval=2, group=grpS)
+numBins      = input.int(48,  "Volume-profile bins",               minval=10, maxval=120, group=grpS)
+maxLookback  = input.int(500, "Max bars back for profile build",   minval=50, maxval=1000, group=grpS)
+bandMult     = input.float(0.5,"LVN zone half-width (x bin width)", minval=0.1, maxval=1.0, group=grpS)
+
+grpL   = "LVN / HVN classification"
+hvnLvnRatio  = input.float(2.5,"HVN:LVN volume ratio (each side >=)", minval=1.5, maxval=5.0, step=0.1, group=grpL)
+hvnFactor    = input.float(0.6,"HVN target threshold (x POC vol)",   minval=0.3, maxval=0.95, step=0.05, group=grpL)
+
+grpE   = "Entry"
+touchWin     = input.int(10,  "Interaction window (bars since touch)", minval=1, maxval=50, group=grpE)
+allowLong    = input.bool(true, "Allow longs",  group=grpE)
+allowShort   = input.bool(true, "Allow shorts", group=grpE)
+
+grpF   = "Filters"
+useHtf       = input.bool(true, "HTF trend filter (MA bias)", group=grpF)
+htfMaLen     = input.int(200, "Trend MA length",  minval=20, group=grpF)
+useSession   = input.bool(false,"Session filter",  group=grpF)
+sessTime     = input.session("0800-2300", "Active session (chart TZ)", group=grpF)
+minRR        = input.float(1.5, "Minimum reward:risk", minval=0.5, step=0.1, group=grpF)
+
+grpR   = "Risk / stop"
+riskPerc     = input.float(0.20,"Risk % of equity per trade", minval=0.01, maxval=2.0, step=0.01, group=grpR)
+useAtrBuf    = input.bool(true, "ATR stop buffer", group=grpR)
+atrLen       = input.int(14,  "ATR length", minval=2, group=grpR)
+atrMult      = input.float(0.25,"ATR buffer x", minval=0.0, step=0.05, group=grpR)
+
+grpV   = "Visuals"
+showProfileBox = input.bool(true, "Draw active LVN zone", group=grpV)
+showNodes      = input.bool(true, "Plot POC / HVN lines", group=grpV)
+
+// ====================== GLOBAL (UNCONDITIONAL) SERIES ========================
+// All ta.* calls live at top scope so they evaluate every bar (v6 requirement).
+ph      = ta.pivothigh(swingLen, swingLen)
+pl      = ta.pivotlow(swingLen, swingLen)
+atrVal  = ta.atr(atrLen)
+trendMa = ta.ema(close, htfMaLen)
+
+// Latest confirmed swing high / low and the bar they printed on.
+var float swHigh    = na
+var float swLow     = na
+var int   swHighBar = na
+var int   swLowBar  = na
+if not na(ph)
+    swHigh    := ph
+    swHighBar := bar_index - swingLen
+if not na(pl)
+    swLow    := pl
+    swLowBar := bar_index - swingLen
+
+// ============================ VOLUME PROFILE =================================
+var array<float> binVol = array.new<float>(numBins, 0.0)
+var float prLow   = na      // profile price floor
+var float prHigh  = na      // profile price ceiling
+var float binW    = na
+
+bothSwings   = not na(swHigh) and not na(swLow) and swHigh > swLow
+newPivot     = (not na(ph)) or (not na(pl))
+rebuild      = bothSwings and newPivot
+
+if rebuild
+    prLow  := math.min(swLow, swHigh)
+    prHigh := math.max(swLow, swHigh)
+    binW   := (prHigh - prLow) / numBins
+    array.fill(binVol, 0.0)
+    int startBar = int(math.min(swHighBar, swLowBar))
+    int look     = int(math.min(maxLookback, bar_index - startBar))
+    if look > 0 and binW > 0
+        for j = 0 to look
+            px  = hl2[j]
+            idx = int(math.floor((px - prLow) / binW))
+            idx := int(math.max(0, math.min(numBins - 1, idx)))
+            array.set(binVol, idx, array.get(binVol, idx) + nz(volume[j]))
+
+// ===================== LVN / HVN ANALYSIS (every bar) ========================
+profileReady = not na(binW) and binW > 0
+maxVol = profileReady ? array.max(binVol) : 0.0
+pocIdx = profileReady ? array.indexof(binVol, maxVol) : -1
+pocPrice = profileReady ? prLow + (pocIdx + 0.5) * binW : na
+
+// Pick the VALID LVN nearest to current close.
+// Valid = local-min bin whose nearest higher-volume area on EACH side is
+// >= hvnLvnRatio x the LVN's own volume (SPEC sec. 2 & 3).
+var float lvnCenter = na
+var int   lvnIdx    = -1
+lvnCenter := na
+lvnIdx    := -1
+if profileReady
+    float bestDist = 1e20
+    for i = 1 to numBins - 2
+        vi = array.get(binVol, i)
+        isValley = vi <= array.get(binVol, i - 1) and vi <= array.get(binVol, i + 1)
+        if isValley
+            // nearest peak to the left
+            float leftPeak = 0.0
+            for k = i - 1 to 0
+                leftPeak := math.max(leftPeak, array.get(binVol, k))
+            // nearest peak to the right
+            float rightPeak = 0.0
+            for k = i + 1 to numBins - 1
+                rightPeak := math.max(rightPeak, array.get(binVol, k))
+            okRatio = leftPeak >= hvnLvnRatio * vi and rightPeak >= hvnLvnRatio * vi
+            if okRatio
+                center = prLow + (i + 0.5) * binW
+                d = math.abs(close - center)
+                if d < bestDist
+                    bestDist  := d
+                    lvnCenter := center
+                    lvnIdx    := i
+
+hasLvn  = not na(lvnCenter)
+halfW   = na(binW) ? na : binW * bandMult
+zoneHi  = hasLvn ? lvnCenter + halfW : na
+zoneLo  = hasLvn ? lvnCenter - halfW : na
+
+// ===================== INTERACTION STATE (every bar) =========================
+touched     = hasLvn and (low <= zoneHi and high >= zoneLo)
+closedBelow = hasLvn and close < zoneLo
+closedAbove = hasLvn and close > zoneHi
+
+bsTouch = ta.barssince(touched)
+bsBelow = ta.barssince(closedBelow)
+bsAbove = ta.barssince(closedAbove)
+
+recentTouch = (not na(bsTouch)) and bsTouch <= touchWin
+hadBelow    = (not na(bsBelow)) and bsBelow <= touchWin
+hadAbove    = (not na(bsAbove)) and bsAbove <= touchWin
+
+// Fresh acceptance close beyond the LVN border, after a recent interaction.
+longBreak  = hasLvn and close > zoneHi and close[1] <= zoneHi and recentTouch
+shortBreak = hasLvn and close < zoneLo and close[1] >= zoneLo and recentTouch
+
+// Setup tag (SPEC sec. 5/6): A=bounce, B/C=push-through reclaim/failure.
+longSetup  = longBreak  ? (hadBelow ? "B/C reclaim" : "A bounce") : na
+shortSetup = shortBreak ? (hadAbove ? "B/C reclaim" : "A bounce") : na
+
+// ============================== FILTERS ======================================
+inSession  = not useSession or not na(time(timeframe.period, sessTime))
+trendLong  = not useHtf or close > trendMa
+trendShort = not useHtf or close < trendMa
+
+// De-dup: don't re-fire on the same LVN we last traded.
+var float lastTradedLvn = na
+sameLvn = (not na(lastTradedLvn)) and (not na(lvnCenter)) and math.abs(lvnCenter - lastTradedLvn) < (na(binW) ? 0 : binW)
+flat    = strategy.position_size == 0
+
+// ============================ LONG ENTRIES ===================================
+if longBreak and allowLong and trendLong and inSession and flat and not sameLvn
+    entryP = close
+    buf    = useAtrBuf ? atrMult * atrVal : 0.0
+    stopP  = zoneLo - buf
+    // Target = nearest structural node ABOVE entry (HVN -> POC -> swing high).
+    float tgtP = na
+    float best = 1e20
+    if profileReady
+        for i = 0 to numBins - 1
+            c = prLow + (i + 0.5) * binW
+            if array.get(binVol, i) >= hvnFactor * maxVol and c > entryP and (c - entryP) < best
+                best := c - entryP
+                tgtP := c
+    if not na(pocPrice) and pocPrice > entryP and (pocPrice - entryP) < (na(tgtP) ? 1e20 : tgtP - entryP)
+        tgtP := pocPrice
+    if na(tgtP) and not na(swHigh) and swHigh > entryP
+        tgtP := swHigh
+    riskD = entryP - stopP
+    rr    = (not na(tgtP) and riskD > 0) ? (tgtP - entryP) / riskD : na
+    if not na(tgtP) and riskD > 0 and rr >= minRR
+        qty = (strategy.equity * riskPerc / 100.0) / riskD
+        strategy.entry("Long", strategy.long, qty=qty, comment=longSetup)
+        strategy.exit("Long X", "Long", stop=stopP, limit=tgtP)
+        lastTradedLvn := lvnCenter
+
+// ============================ SHORT ENTRIES ==================================
+if shortBreak and allowShort and trendShort and inSession and flat and not sameLvn
+    entryP = close
+    buf    = useAtrBuf ? atrMult * atrVal : 0.0
+    stopP  = zoneHi + buf
+    // Target = nearest structural node BELOW entry (HVN -> POC -> swing low).
+    float tgtP = na
+    float best = 1e20
+    if profileReady
+        for i = 0 to numBins - 1
+            c = prLow + (i + 0.5) * binW
+            if array.get(binVol, i) >= hvnFactor * maxVol and c < entryP and (entryP - c) < best
+                best := entryP - c
+                tgtP := c
+    if not na(pocPrice) and pocPrice < entryP and (entryP - pocPrice) < (na(tgtP) ? 1e20 : entryP - tgtP)
+        tgtP := pocPrice
+    if na(tgtP) and not na(swLow) and swLow < entryP
+        tgtP := swLow
+    riskD = stopP - entryP
+    rr    = (not na(tgtP) and riskD > 0) ? (entryP - tgtP) / riskD : na
+    if not na(tgtP) and riskD > 0 and rr >= minRR
+        qty = (strategy.equity * riskPerc / 100.0) / riskD
+        strategy.entry("Short", strategy.short, qty=qty, comment=shortSetup)
+        strategy.exit("Short X", "Short", stop=stopP, limit=tgtP)
+        lastTradedLvn := lvnCenter
+
+// ============================== VISUALS ======================================
+plot(useHtf      ? trendMa  : na, "Trend MA", color=color.new(color.orange, 0), linewidth=1)
+plot(showNodes   ? pocPrice : na, "POC",      color=color.new(color.fuchsia, 0), style=plot.style_linebr, linewidth=2)
+plot(hasLvn      ? zoneHi   : na, "LVN top",  color=color.new(color.aqua, 0), style=plot.style_linebr)
+plot(hasLvn      ? zoneLo   : na, "LVN bot",  color=color.new(color.aqua, 0), style=plot.style_linebr)
+
+var box lvnBox = na
+if showProfileBox
+    if hasLvn
+        if na(lvnBox)
+            lvnBox := box.new(bar_index - 50, zoneHi, bar_index + 5, zoneLo, border_color=color.new(color.aqua, 40), bgcolor=color.new(color.aqua, 88))
+        else
+            box.set_lefttop(lvnBox, bar_index - 50, zoneHi)
+            box.set_rightbottom(lvnBox, bar_index + 5, zoneLo)
+
+plotshape(longBreak  and flat ? low  : na, "Long sig",  shape.triangleup,   location.belowbar, color.new(color.lime, 0), size=size.tiny)
+plotshape(shortBreak and flat ? high : na, "Short sig", shape.triangledown, location.abovebar, color.new(color.red, 0),  size=size.tiny)
+
+// ============================== TODO =========================================
+// SPEC sec. 7 order-flow confirmation NOT implemented here (no native footprint /
+// reliable delta on standard Pine). Options: request.security_lower_tf for crude
+// delta, or — preferred — gate these in the Python backtester. Also deferred:
+// setup-type stat split, session/year breakdowns, CPCV/PBO/DSR (Python side).
+// =============================================================================

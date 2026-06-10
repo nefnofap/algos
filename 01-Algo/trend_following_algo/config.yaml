@@ -1,0 +1,49 @@
+# Institutional Trend Following - SMO framework configuration.
+# SMO = Structure (Volume Profile) + Momentum (Hull MA) + Order Flow (Footprint).
+
+# --- v1 core parameters ---
+hull_period: 20
+atr_period: 14
+imbalance_ratio: 3.0
+min_stacked_imbalances: 3
+absorption_volume_threshold: 2.0
+
+stop_loss_atr_multiplier: 1.5
+trailing_stop_atr_multiplier: 1.0
+trail_threshold_pct: 0.01
+fallback_pct: 0.004
+
+risk_per_trade_pct: 0.01
+position_min: 1
+position_max: 10
+
+value_area_percentage: 0.70
+lvn_threshold: 0.5      # rows below 0.5x mean row volume are LVNs
+hvn_threshold: 1.5      # rows above 1.5x mean row volume are HVNs
+
+min_confluence_confidence: 0.70
+min_rr: 2.0             # fixed 2:1 take-profit
+
+account_balance: 10000.0
+tick_size: 0.25
+profile_lookback: 100
+
+# Contract multipliers (point value per contract).
+contract_multipliers:
+  ES: 50
+  NQ: 20
+  NIFTY: 50
+  BANKNIFTY: 25
+  DEFAULT: 1
+
+# --- v2 enhancements (designed, optional; OFF by default = v1 behavior) ---
+v2:
+  atr_regime_filter: false      # skip when ATR in bottom/top percentile (chop & panic)
+  atr_low_pct: 0.10
+  atr_high_pct: 0.90
+  mtf_hull: false               # a slower Hull MA must agree
+  mtf_hull_period: 50
+  hvn_take_profit: false        # target nearest opposing HVN instead of blind 2R
+  breakeven_trail: false        # breakeven at +0.5R, then ATR-trail at +1R
+  anti_proximity: false         # reject entries with too little room to target
+  anti_proximity_min_rr: 1.0

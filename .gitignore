@@ -1,0 +1,38 @@
+# ── Data & Results ──────────────────────────────────────
+*.csv
+*.png
+*.jpg
+*.zip
+*.pkl
+*.json
+!CLAUDE.md
+!requirements.txt
+
+# ── Python ──────────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# ── IDE / OS ────────────────────────────────────────────
+.obsidian/
+.claude/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# ── Git submodules ─────────────────────────────────────
+01-Algo/**/.git/
+
+# ── Logs / temp ────────────────────────────────────────
+*.log
+*.tmp
+*.bak
+
+# ── Downloads clutter ──────────────────────────────────
+01-Algo/**/results_*/
+01-Algo/**/results_real/
+summarized results/
+*.pdf
+*.pdf

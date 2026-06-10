@@ -1,0 +1,11 @@
+# Execution engine — core (no extra deps beyond the strategies' own requirements)
+numpy>=1.24
+pandas>=2.0
+
+# cTrader live (demo) broker — only needed for --broker ctrader
+# ctrader-open-api>=0.9.2
+# twisted>=22.0
+# protobuf>=4.0
+
+# Load .env automatically (optional convenience)
+# python-dotenv>=1.0
